@@ -1,0 +1,71 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -468,6 +468,15 @@
+     static const bool active = [] {
+         const char *p = getprogname();
+         return p && (!strcmp(p,"Terminal") || !strcmp(p,"WindowServer"));
++    }();
++    return active;
++}
++
++// Keep the direct import path for all other applications, including WindowServer.
++static inline bool nm470_terminal_shadow(void) {
++    static const bool active=[] {
++        const char *p=getprogname();
++        return p && strcmp(p,"Terminal")==0;
+     }();
+     return active;
+ }
+@@ -8857,6 +8866,8 @@
+             BOOL needsUpload = NO;
+             [_shadowCond lock];
+             needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;
++            // An unchanged IOSurface seed alone need not imply unchanged backing data.
++            if (nm470_terminal_shadow()) needsUpload=YES;
+             [_shadowCond unlock];
+             BOOL copyOk = YES;
+             if (needsUpload) {
+@@ -12881,6 +12892,25 @@
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+     if (sDisableCaptureSync || !tex) return NO;
++    static const bool sForceWsScanoutSync = []() {
++        const char *e = getenv("NATIVE_METAL_FORCE_WS_SCANOUT_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    // Linear-scanout displays (e.g. TB710FU GopDisplay OPT-E1) composite to linear
++    // BGRA swapchains inside CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate,
++    // where finishExternalUpdate drains pending submits and GopDisplay waits on the
++    // per-surface GPU fence asynchronously in-kernel before latching DPU scanout.
++    if (!sForceWsScanoutSync &&
++        nm_v2_is_window_server_proc() &&
++        pthread_main_np() != 0 &&
++        gNmWsFinishHooked.load(std::memory_order_acquire) &&
++        gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
++        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
++            return NO;
++        }
++    }
+     __unsafe_unretained NMV2Texture *base = tex;
+     while (base->_parentTexture) base = base->_parentTexture;
+     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
+@@ -40987,6 +41017,17 @@
+     }
+ 
+     BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    // Terminal's BGRA window backing is also updated by the CPU between Metal passes.
++    // Use #510 to preserve unmodified rows including short last rows. All regular
++    // format, span, lock, alias, submission and fence validation still applies.
++    if (nm470_terminal_shadow() && planeCount==0 && plane==0 && !bindBiPlanarYCbCr &&
++        (fmt==NM_FMT_BGRA8_UNORM || fmt==NM_FMT_BGRA8_UNORM_SRGB) &&
++        (surfFourCC==0x42475241u || surfFourCC==0u) &&
++        desc.width==IOSurfaceGetWidth(iosurface) && desc.height==IOSurfaceGetHeight(iosurface) &&
++        desc.width>=64 && desc.height>=32 && bpr>=4ULL*desc.width && bpr<=4ULL*desc.width+255u &&
++        planeHeight==desc.height && planeBytes<=64ULL*1024*1024) {
++        p0NeedsShadow=YES;
++    }
+     BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+ 
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level

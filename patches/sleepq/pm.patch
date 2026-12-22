@@ -1,0 +1,91 @@
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -566,7 +566,11 @@
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
+ extern "C" unsigned int tb710fu_wake_ready;
+-extern "C" { unsigned int tb470_pm[4]; }
++extern "C" { unsigned int tb470_pm[16]; }
++#define Q470(i) ((void)__atomic_add_fetch(&tb470_pm[i],1u,__ATOMIC_RELAXED))
++#define V470(i,x) __atomic_store_n(&tb470_pm[i],(uint32_t)(x),__ATOMIC_RELAXED)
++#define FLAGS470() V470(7,(systemBooting?1u:0u)|(systemShutdown?2u:0u)|(gWillShutdown?4u:0u)|(userDisabledAllSleep?8u:0u))
++
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -1827,6 +1831,7 @@
+ 
+ 	userDisabledAllSleep = false;
+ 	systemBooting = true;
++	FLAGS470();
+ 	idleSleepEnabled = false;
+ 	idleSleepRevertible = true;
+ 	sleepSlider = 0;
+@@ -2104,6 +2109,7 @@
+ 				idleMilliSeconds = n->unsigned32BitValue();
+ 			}
+ 		} else if (key->isEqualTo(boot_complete_string.get())) {
++			Q470(4);
+ 			pmPowerStateQueue->submitPowerEvent(kPowerEventSystemBootCompleted);
+ 		} else if (key->isEqualTo(sys_shutdown_string.get())) {
+ 			if ((b = OSDynamicCast(OSBoolean, obj))) {
+@@ -3026,6 +3032,7 @@
+ IOReturn
+ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
+ {
++	Q470(14); FLAGS470();
+ 	/* Called from both gated and non-gated context */
+ 
+ 	if (!checkSystemSleepEnabled() || !pmPowerStateQueue) {
+@@ -3048,6 +3055,7 @@
+ void
+ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ {
++	Q470(15);
+ #if !__i386__ && !__x86_64__
+ 	uint64_t    timeSinceReset = 0;
+ #endif
+@@ -7737,6 +7745,7 @@
+ void
+ IOPMrootDomain::requestUserActive(IOService *device, const char *reason)
+ {
++	Q470(13);
+ #if DISPLAY_WRANGLER_PRESENT
+ 	if (wrangler) {
+ 		wrangler->activityTickle(0, 0);
+@@ -7836,6 +7845,7 @@
+ 		}
+ 
+ 		if (systemBooting || systemShutdown || gWillShutdown) {
++			FLAGS470();
+ 			err = kPMSystemRestartBootingInProgress; // 2. restart or shutdown in progress
+ 			break;
+ 		}
+@@ -8500,6 +8510,11 @@
+ IOPMrootDomain::dispatchPowerEvent(
+ 	uint32_t event, void * arg0, uint64_t arg1 )
+ {
++    Q470(8); V470(9,event);
++    if (event == kPowerEventReceivedPowerNotification) Q470(10);
++    if (event == kPowerEventSystemBootCompleted) Q470(11);
++    if (event == kPowerEventPolicyStimulus && (uintptr_t)arg0 == kStimulusDemandSystemSleep) Q470(12);
++
+ 	ASSERT_GATED();
+ 
+ 	switch (event) {
+@@ -8517,6 +8532,7 @@
+ 		DLOG("power event %u args %p 0x%llx\n", event, OBFUSCATE(arg0), arg1);
+ 		if (systemBooting) {
+ 			systemBooting = false;
++			Q470(5); FLAGS470();
+ 
+ 			if (PE_get_default("sleep-disabled", &gSleepDisabledFlag, sizeof(gSleepDisabledFlag))) {
+ 				DLOG("Setting gSleepDisabledFlag to %u from device tree\n", gSleepDisabledFlag);
+@@ -8809,6 +8825,7 @@
+ IOReturn
+ IOPMrootDomain::receivePowerNotification( UInt32 msg )
+ {
++	if (msg & kIOPMSleepNow) { Q470(6); FLAGS470(); }
+ 	if (msg & kIOPMPowerButton) {
+ 		uint32_t currentPhase = pmTracer->getTracePhase();
+ 		if (currentPhase != kIOPMTracePointSystemUp && currentPhase > kIOPMTracePointSystemSleep) {

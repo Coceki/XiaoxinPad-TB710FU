@@ -1,0 +1,215 @@
+--- a/package/Tb710fuInput/Tb710fuInputProbe.cpp
++++ b/package/Tb710fuInput/Tb710fuInputProbe.cpp
+@@ -1743,6 +1743,83 @@
+     thread_terminate(current_thread());
+ }
+ 
++// Retain a logical contact across at most three missing polls. Only the direct
++// touch loop owns this state. Do not synthesize location, pressure or timestamps.
++struct DragChain470 {
++    enum Action { Pass, Hold, Continue, Renumber, End };
++    uint64_t last, motion, firstMissing;
++    int32_t x,y,dx,dy;
++    uint8_t raw,hid,gaps,streak;
++    bool releasePending;
++    bool mapped() const {return raw && hid && raw!=hid;}
++    bool held() const {return gaps || mapped() || releasePending;}
++    void reset(){*this=DragChain470{};}
++    // A decoded single point can hide an explicit up or another malformed
++    // digit. A transition must have exactly one unambiguous moving slot.
++    static bool solo(const uint8_t *b,unsigned id) {
++        unsigned found=0;
++        for(unsigned i=0;i<10;i++) {
++            unsigned h=b[6*i];
++            if(!h || h==255) continue;
++            if(!id || h!=(id*8u+2u) || found) return false;
++            found++;
++        }
++        return found==(id?1u:0u);
++    }
++    void remember(uint64_t t,unsigned phys,unsigned logical,int32_t px,int32_t py) {
++        const int32_t vx=px-x,vy=py-y,r=vx*vx+vy*vy;
++        if(!hid || hid!=logical || t<=last || t-last>12000000ull) {
++            motion=0;streak=0;
++        } else if(r>=36 && r<=320*320) {
++            bool aligned=motion && t-motion<=14000000ull && vx*dx+vy*dy>0;
++            streak=aligned?2:1;
++            motion=t;dx=vx;dy=vy;
++        } else if(r>4 || !motion || t-motion>6000000ull) {
++            motion=0;streak=0;
++        }
++        // Exact repeats do not give a stale velocity a new timestamp.
++        x=px;y=py;last=t;raw=(uint8_t)phys;hid=(uint8_t)logical;gaps=0;
++    }
++    Action decide(bool direct,unsigned prev,uint64_t t,unsigned n,
++                  unsigned id,int32_t px,int32_t py,const uint8_t *b) const {
++        if(releasePending) return End;
++        if(!direct || !hid || prev!=hid || t<=last || n>1)
++            return held()?End:Pass;
++        bool moving=motion && t-motion<=14000000ull && streak;
++        if(gaps && (t<=firstMissing || t-firstMissing>8000000ull)) return End;
++        if(!n) {
++            if(solo(b,0) && moving && gaps<3 && t-last<=9000000ull &&
++               (gaps || t-motion<=8000000ull)) return Hold;
++            return End;
++        }
++        const bool changed=id!=raw;
++        if(!gaps && !changed) {
++            if(mapped() && (!solo(b,id) || t-last>12000000ull)) return End;
++            return Pass;
++        }
++        if(!moving || !id || t-last>12000000ull || !solo(b,id)) return End;
++        int32_t vx=px-x,vy=py-y;
++        int32_t dot=vx*dx+vy*dy,cross=vx*dy-vy*dx;
++        int32_t r=vx*vx+vy*vy;
++        if(dot<=0 || r>320*320) return End;
++        if(changed) {
++            // Stronger gate for a new controller ID. Require two aligned moves,
++            // a forward cone and a displacement compatible with recent speed.
++            if(streak<2 || cross>dot || cross < -dot ||
++               (!gaps && (t-last>6000000ull || t-motion>8000000ull))) return End;
++            int32_t speed=(dx<0?-dx:dx)+(dy<0?-dy:dy);
++            int32_t limit=24+speed*(3+2*gaps);
++            if(r>limit*limit || r<4) return End;
++            return Renumber;
++        }
++        return Continue;
++    }
++};
++
++// Stats contain no coordinates, sampled IDs or timing history.
++static unsigned dragchainStats[13];
++#define DG470(k) ((void)__atomic_add_fetch(&dragchainStats[k],1u,__ATOMIC_RELAXED))
++#define DR470(k) __atomic_load_n(&dragchainStats[k],__ATOMIC_RELAXED)
+ void touch_dispatch_frame(const struct tb710fu_track_point *points, int clampedCount)
+ {
+     if (!gBuf) {
+@@ -1798,8 +1875,10 @@
+         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
+             gBuf->gesture, mode, n, xs, ys, ids, nowMs);
+         if (go.cancelDirectTouch || go.suppressDirectTouch) {
++            if (go.cancelDirectTouch && gPrevTouchCount) DG470(5);
+             touch_submit(nullptr, 0);
+         } else if (go.edgeDropMask != 0u) {
++            if (gPrevTouchCount && n==1u) DG470(6);
+             struct tb710fu_track_point fpts[opd2515_touch::kMaxContacts] = {};
+             int fn = 0;
+             for (uint32_t i = 0u; i < n; ++i) {
+@@ -1815,8 +1894,26 @@
+     }
+ }
+ 
++static bool dragchainEnd(DragChain470 &d)
++{
++    d.reset();
++    if(gPrevTouchCount) touch_dispatch_frame(nullptr,0);
++    if(gPrevTouchCount) {
++        // Do not allow another press to overtake an unaccepted release.
++        d.releasePending=true;DG470(9);
++        return false;
++    }
++    return true;
++}
++static void dragchainAbort(DragChain470 &d)
++{
++    if(d.held()) {DG470(7);(void)dragchainEnd(d);}
++    else d.reset();
++}
++
+ void touch_loop(void)
+ {
++    DragChain470 dragchain={};
+     unsigned frames = 0u;
+     unsigned errors = 0u;
+     bool firstContactLogged = false;
+@@ -1840,6 +1937,7 @@
+ 
+     while (!gStop) {
+         if (tb710fu_backlight_is_off()) {
++            dragchainAbort(dragchain);
+             if (pointerId != 0u) {
+                 pointer_submit(0, pointerX, pointerY);
+                 pointerId = 0u;
+@@ -1933,6 +2031,7 @@
+ 
+         if (tb710fu_nvt_read(&gChip, gChip.event_buf, reportBuf, sizeof(reportBuf)) !=
+             TB710FU_NVT_OK) {
++            dragchainAbort(dragchain);
+             errors++;
+             __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
+             if (errors == 1u || (errors % 100u) == 0u)
+@@ -1956,6 +2055,7 @@
+         count = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
+                                           TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
+                                           rawPoints, TB710FU_NVT_MAX_CONTACTS);
++        if (count < 0) dragchainAbort(dragchain);
+         if (count == TB710FU_NVT_ERR_FRAME) {
+             if (reportBuf[0] == 0x77u) {
+                 IOSleep(10);
+@@ -2025,6 +2125,7 @@
+ 
+         /* Do not wake on touch while the panel is off; only the Power button wakes. */
+         if (tb710fu_backlight_is_off()) {
++            dragchainAbort(dragchain);
+             IOSleep(100);
+             continue;
+         }
+@@ -2061,7 +2162,48 @@
+             points[i].y = (int32_t)rawPoints[i].y;
+             points[i].pressure = 1;
+         }
+-        touch_dispatch_frame(points, clampedCount);
++        const bool direct470=gBuf && !gPointerDevice && !gPenActive &&
++            __atomic_load_n(&gTouchActiveMode,__ATOMIC_ACQUIRE)==opd2515_touch::kModeTouch &&
++            __atomic_load_n(&gTouchCfgSeq,__ATOMIC_ACQUIRE)==gTouchAppliedCfgSeq &&
++            !gBuf->gesture.directEdgeZone && !gBuf->gesture.directTouchSuppressedPrev &&
++            !gBuf->gesture.edgeRejectedMask && !gBuf->gesture.fourActive && !gBuf->gesture.directThreeActive;
++        const uint64_t at470=now_ns();
++        const unsigned prev470=gPrevTouchCount==1u?gPrevTouchIds[0]:0u;
++        const unsigned curr470=clampedCount==1?points[0].id:0u;
++        if (direct470 && prev470 && !clampedCount && !dragchain.gaps) {
++            DG470(0);
++            if (!DragChain470::solo(reportBuf,0)) DG470(8);
++        }
++        if (direct470 && curr470 && prev470 && dragchain.raw && dragchain.raw!=curr470) DG470(4);
++        const auto action470=dragchain.decide(direct470,prev470,at470,(unsigned)clampedCount,
++            curr470,curr470?points[0].x:0,curr470?points[0].y:0,reportBuf);
++        if(action470==DragChain470::Hold) {
++            if(!dragchain.gaps) {dragchain.firstMissing=at470;DG470(1);}
++            else DG470(10);
++            ++dragchain.gaps;
++            IOSleep(2);
++            continue;
++        }
++        if(action470==DragChain470::End) {
++            if(dragchain.gaps) DG470(3);
++            if(dragchain.mapped() && clampedCount>1) DG470(12);
++            if(!dragchainEnd(dragchain)) {IOSleep(2);continue;}
++        }
++        if(action470==DragChain470::Renumber) DG470(11);
++        if(action470==DragChain470::Renumber || action470==DragChain470::Continue) {
++            if(dragchain.gaps) DG470(2);
++        }
++        // An alias belongs only to the accepted direct single-finger gesture.
++        // Never pass it into the pointer, pen, keyboard or multi-finger paths.
++        const bool keep470=direct470 && curr470 && dragchain.hid && dragchain.hid==prev470 &&
++            (curr470==dragchain.raw || action470==DragChain470::Renumber);
++        const unsigned logical470=keep470?dragchain.hid:curr470;
++        if(keep470) points[0].id=(uint8_t)logical470;
++        if(action470!=DragChain470::End || clampedCount>0)
++            touch_dispatch_frame(points, clampedCount);
++        if(direct470 && curr470 && gPrevTouchCount==1u && gPrevTouchIds[0]==logical470) {
++            dragchain.remember(at470,curr470,logical470,points[0].x,points[0].y);
++        } else dragchain.reset();
+ 
+         /* Keep mouse button sequencing independent of native multitouch.
+          * Lifting one finger must not suppress the others or the final up. */
+@@ -3253,6 +3395,8 @@
+ 
+ extern "C" void tb710fu_input_report(void)
+ {
++    printf("DragChain470 zero=%u check=%u joined=%u lift=%u reid=%u cancel=%u edge=%u abort=%u explicit=%u retry=%u more=%u mapped=%u multi=%u\n",
++           DR470(0),DR470(1),DR470(2),DR470(3),DR470(4),DR470(5),DR470(6),DR470(7),DR470(8),DR470(9),DR470(10),DR470(11),DR470(12));
+     printf("TouchFit470 mode=%u\n",tb_fit470?tb_fit470():2u);
+     printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
+            "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "

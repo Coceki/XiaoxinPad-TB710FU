@@ -1,0 +1,43 @@
+--- a/package/Tb710fuInput/Tb710fuInputProbe.cpp
++++ b/package/Tb710fuInput/Tb710fuInputProbe.cpp
+@@ -1370,12 +1370,21 @@
+     return true;
+ }
+ 
++extern "C" unsigned tb_fit470(void) __attribute__((weak_import));
++static inline uint16_t fit470(uint32_t val,uint32_t maximum,bool axisX){
++    const uint32_t span=axisX?3067u:1916u, offset=axisX?66u:80u, panel=axisX?3199u:1999u;
++    return (uint16_t)(((uint64_t)offset*maximum+(uint64_t)val*span+panel/2u)/panel);
++}
+ void pointer_submit(int down, uint16_t x, uint16_t y)
+ {
+     uint8_t report[TB710FU_HID_POINTER_BYTES];
+     unsigned length;
+ 
+     if (!gPointerReport || !gPointerVtableReady || !gPointerDevice) return;
++    if(tb_fit470 && tb_fit470()){
++        x=fit470(x,TB710FU_HID_POINTER_MAX,true);
++        y=fit470(y,TB710FU_HID_POINTER_MAX,false);
++    }
+     length = tb710fu_hid_pointer_report(down, x, y, report, sizeof(report));
+     if (length == 0u) return;
+     if (gPointerReportSent && memcmp(report, gLastPointer, length) == 0) return;
+@@ -1444,6 +1453,10 @@
+ 
+ inline uint16_t norm_touch_coord(int32_t value, uint32_t logicalMax)
+ {
++    if(tb_fit470 && tb_fit470()){
++        uint32_t v=value<0?0u:((uint32_t)value>logicalMax?logicalMax:(uint32_t)value);
++        value=fit470(v,logicalMax,logicalMax==TB710FU_HID_TOUCH_LOGICAL_X);
++    }
+     if (value <= 0) return 0u;
+     if ((uint32_t)value >= logicalMax) return TB710FU_HID_TOUCH_NORM_MAX;
+     return (uint16_t)(((uint64_t)(uint32_t)value * TB710FU_HID_TOUCH_NORM_MAX) / logicalMax);
+@@ -3213,6 +3226,7 @@
+ 
+ extern "C" void tb710fu_input_report(void)
+ {
++    printf("TouchFit470 mode=%u\n",tb_fit470?tb_fit470():2u);
+     printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
+            "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u "
+            "cover=%d(%u/%u) torch=%dmA dtw=%d(%u) pen=%d(rc=%d,f=%u) pogo=%d(att=%d,uart=%u,rx=%u/%u)\n",

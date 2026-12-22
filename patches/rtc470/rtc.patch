@@ -1,0 +1,178 @@
+--- a/package/Tb710fuInput/Tb710fuInputProbe.cpp
++++ b/package/Tb710fuInput/Tb710fuInputProbe.cpp
+@@ -96,6 +96,9 @@
+  * link time against the fileset. Declaring it inside the anonymous namespace
+  * below gives it internal linkage and fails -Wundefined-internal. */
+ extern kmod_info_t g_kernel_kmod_info;
++
++extern "C" void armdt_platform_clock_register(int (*reader)(uint64_t *),void (*setter)(uint64_t));
++extern "C" volatile uint64_t armdt_platform_clock_floor;
+ 
+ namespace {
+ 
+@@ -2903,14 +2906,12 @@
+     thread_terminate(current_thread());
+ }
+ 
+-void keys_start(void)
+-{
+-    if (!map_region(TB710FU_SPMI_CORE_BASE, TB710FU_SPMI_CORE_BYTES, gSpmiCore) ||
+-        !map_region(TB710FU_SPMI_OBS_BASE, TB710FU_SPMI_OBS_BYTES, gSpmiObs) ||
+-        !map_region(TB710FU_SPMI_CNFG_BASE, TB710FU_SPMI_CNFG_BYTES, gSpmiCnfg)) {
+-        TB710FU_LOG("keys: SPMI windows did not map\n");
+-        return;
+-    }
++static bool rtc470Map()
++{
++    if(gSpmi.read32) return true;
++    if((!gSpmiCore.va && !map_region(TB710FU_SPMI_CORE_BASE,TB710FU_SPMI_CORE_BYTES,gSpmiCore)) ||
++       (!gSpmiObs.va && !map_region(TB710FU_SPMI_OBS_BASE,TB710FU_SPMI_OBS_BYTES,gSpmiObs)) ||
++       (!gSpmiCnfg.va && !map_region(TB710FU_SPMI_CNFG_BASE,TB710FU_SPMI_CNFG_BYTES,gSpmiCnfg))) return false;
+     gSpmi.core = &gSpmiCore;
+     gSpmi.obs = &gSpmiObs;
+     gSpmi.cnfg = &gSpmiCnfg;
+@@ -2919,6 +2920,99 @@
+     gSpmi.write32 = spmi_write;
+     gSpmi.barrier = spmi_barrier;
+     gSpmi.ctx = nullptr;
++    return true;
++}
++
++// TB710FU 470 PMK8550, SID 0, RTC PPID 0x061. Observer transactions only.
++// Offset is zero unless this board's counter is independently calibrated.
++// The Android time_daemon files, alarm, clock registers and SDAM remain untouched.
++struct Rtc470 {
++    enum { OK=0, MAP=1, APID=2, CONTROL=3, STOPPED=4, IO=5, CARRY=6,
++           BEFORE=7, FUTURE=8, BUSY=9, DISCONTINUITY=10 };
++    int apid;
++    unsigned ready,busy,calls,rc,raw,baseRaw;
++    uint64_t baseNs;
++    static constexpr int64_t offsetSeconds=0;
++    int attach(const tb710fu_spmi *bus) {
++        apid=-1;
++        if(tb710fu_spmi_find_apid(bus,0x061u,&apid) || apid<0) return APID;
++        ready=1;
++        return OK;
++    }
++    int sample(const tb710fu_spmi *bus,uint32_t *seconds) const {
++        uint8_t ctl=0;
++        if(!ready || tb710fu_spmi_read8(bus,apid,0x46,&ctl)) return CONTROL;
++        if(!(ctl&0x80u)) return STOPPED;
++        for(unsigned attempt=0;attempt<3;++attempt) {
++            uint8_t b[4]={},verify=0;
++            for(unsigned i=0;i<4;++i)
++                if(tb710fu_spmi_read8(bus,apid,(uint8_t)(0x48u+i),b+i)) return IO;
++            if(tb710fu_spmi_read8(bus,apid,0x48,&verify)) return IO;
++            // Even a one-second increment repeats the sample.
++            if(b[0]!=verify) continue;
++            *seconds=(uint32_t)b[0] | ((uint32_t)b[1]<<8) |
++                ((uint32_t)b[2]<<16) | ((uint32_t)b[3]<<24);
++            return OK;
++        }
++        return CARRY;
++    }
++    static int convert(uint32_t sec,int64_t shift,uint64_t floor,uint64_t *out) {
++        if(!sec || sec==0xffffffffu || shift < -4294967295LL || shift>4294967295LL)
++            return DISCONTINUITY;
++        int64_t adjusted=(int64_t)sec+shift;
++        if(adjusted<1672531200LL || (uint64_t)adjusted<floor) return BEFORE;
++        if(adjusted>=4102444800LL || (floor && (uint64_t)adjusted-floor>5ull*366*86400)) return FUTURE;
++        *out=(uint64_t)adjusted;
++        return OK;
++    }
++    // Called outside the calendar lock. No waits, remapping or allocations.
++    int read(const tb710fu_spmi *bus,uint64_t floor,uint64_t *out) {
++        __atomic_add_fetch(&calls,1u,__ATOMIC_RELAXED);
++        if(__atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE))return BUSY;
++        uint32_t sec=0;
++        int result=sample(bus,&sec);
++        if(!result){
++            __atomic_store_n(&raw,sec,__ATOMIC_RELAXED);
++            if(sec<baseRaw || sec-baseRaw>5ull*366*86400)result=DISCONTINUITY;
++            else result=convert(sec,offsetSeconds,floor,out);
++        }
++        __atomic_store_n(&rc,(unsigned)result,__ATOMIC_RELAXED);
++        __atomic_store_n(&busy,0u,__ATOMIC_RELEASE);
++        return result;
++    }
++};
++
++static Rtc470 rtc470;
++static int rtc470Read(uint64_t *out)
++{
++    if(!out) return -1;
++    return rtc470.read(&gSpmi,armdt_platform_clock_floor,out)==Rtc470::OK?0:-1;
++}
++static void rtc470Report()
++{
++    uint32_t sec=0;
++    int status=Rtc470::BUSY;
++    uint64_t elapsed=0;
++    if(rtc470.ready && !__atomic_exchange_n(&rtc470.busy,1u,__ATOMIC_ACQUIRE)){
++        status=rtc470.sample(&gSpmi,&sec);
++        __atomic_store_n(&rtc470.busy,0u,__ATOMIC_RELEASE);
++        uint64_t t=now_ns();
++        if(t>rtc470.baseNs)elapsed=(t-rtc470.baseNs)/1000000ull;
++    }
++    printf("RTC470 apid=%d ready=%u boot=%u calls=%u rc=%u raw=%u floor=%llu now=%u live=%d ms=%llu shift=%lld\n",
++           rtc470.apid,rtc470.ready,rtc470.baseRaw,__atomic_load_n(&rtc470.calls,__ATOMIC_RELAXED),
++           __atomic_load_n(&rtc470.rc,__ATOMIC_RELAXED),__atomic_load_n(&rtc470.raw,__ATOMIC_RELAXED),
++           (unsigned long long)armdt_platform_clock_floor,sec,status,(unsigned long long)elapsed,
++           (long long)Rtc470::offsetSeconds);
++}
++
++void keys_start(void)
++{
++    if(!rtc470Map()){
++        TB710FU_LOG("keys: SPMI windows did not map\n");
++        return;
++    }
++
+ 
+     {
+         int result = tb710fu_keys_open(&gSpmi, &gKeys);
+@@ -3141,6 +3235,20 @@
+ 
+ } /* namespace */
+ 
++extern "C" void tb710fu_rtc470_start(void)
++{
++    rtc470.apid=-1;
++    rtc470.rc=Rtc470::MAP;
++    if(!rtc470Map())return;
++    rtc470.rc=rtc470.attach(&gSpmi);
++    if(rtc470.rc)return;
++    rtc470.baseNs=now_ns();
++    rtc470.rc=rtc470.sample(&gSpmi,&rtc470.baseRaw);
++    if(rtc470.rc)return;
++    // Platform sets its build floor before calling the reader. No setter.
++    armdt_platform_clock_register(rtc470Read,nullptr);
++}
++
+ extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value)
+ {
+     IOLock *lock = __atomic_load_n(&gQupVoteLock, __ATOMIC_ACQUIRE);
+@@ -3395,6 +3503,7 @@
+ 
+ extern "C" void tb710fu_input_report(void)
+ {
++    rtc470Report();
+     printf("DragChain470 zero=%u check=%u joined=%u lift=%u reid=%u cancel=%u edge=%u abort=%u explicit=%u retry=%u more=%u mapped=%u multi=%u\n",
+            DR470(0),DR470(1),DR470(2),DR470(3),DR470(4),DR470(5),DR470(6),DR470(7),DR470(8),DR470(9),DR470(10),DR470(11),DR470(12));
+     printf("TouchFit470 mode=%u\n",tb_fit470?tb_fit470():2u);
+--- a/patches/xnu/core/0007-tb710fu-cdc-start.patch
++++ b/patches/xnu/core/0007-tb710fu-cdc-start.patch
+@@ -13,7 +13,12 @@
+ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+ --- a/bsd/kern/bsd_init.c
+ +++ b/bsd/kern/bsd_init.c
+-@@ -792,6 +792,10 @@
++@@ -791,7 +791,15 @@
++ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
+++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
+++	extern void tb710fu_rtc470_start(void);
+++	tb710fu_rtc470_start();
+++#endif
+  	IOKitInitializeTime();
+  
+  	/* Initialize the file systems. */

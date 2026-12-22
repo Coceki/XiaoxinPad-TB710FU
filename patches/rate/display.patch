@@ -1,0 +1,12 @@
+--- a/scripts/build-tb710fu-gop-display.py
++++ b/scripts/build-tb710fu-gop-display.py
+@@ -2650,6 +2650,9 @@
+     announce="OriginalLegacyStateRequest request={1,0,0,1,1,{}};\n        applyStateRequest(&request,false);"
+     assert source470.count(announce)==1 and "if(primary && bootMapping)announcePoweredByFirmware();" in source470
+     source470=source470.replace(announce, 'OriginalLegacyStateRequest request={0,1,0,1,1,{}};\n        int rc470=applyStateRequest(&request,false);\n        IOLog("Present470 primary requested=1 powered=1 rc=%x\\n",rc470);')
++    assert source470.count('const bool isSubDest=')==1
++    source470=source470.replace('const bool isSubDest=','const bool full470=width==3200u && height==2000u && !rotFlags &&\n            srect[0]==0u && srect[1]==0u && srect[2]==width && srect[3]==height &&\n            drect[0]==66u && drect[1]==80u && drect[2]==3068u && drect[3]==1917u;\n        static uint32_t last470=~0u;\n        const uint32_t tag470=(rotFlags<<24) | (drect[1]<<12) | drect[3];\n        if(last470!=tag470){\n            last470=tag470;\n            IOLog("Rect470 rot=%u src=%u,%u,%u,%u dst=%u,%u,%u,%u fill=%u\\n",rotFlags,srect[0],srect[1],srect[2],srect[3],drect[0],drect[1],drect[2],drect[3],(unsigned)full470);\n        }\n        __atomic_store_n(&gFit470,full470?1u:0u,__ATOMIC_RELEASE);\n        if(full470){drect[0]=drect[1]=0u;drect[2]=width;drect[3]=height;}\n        const bool isSubDest=')
++    source470='static unsigned gFit470=0; extern "C" unsigned tb_fit470(void){return __atomic_load_n(&gFit470,__ATOMIC_ACQUIRE);}\n'+source470
+     gen_display.write_text(source470)
+ 
+     includes = [output, gop_dir, device / 'package', tree / '.cache/xnu-work/osfmk',

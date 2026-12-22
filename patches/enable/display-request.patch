@@ -1,0 +1,17 @@
+diff --git a/scripts/build-tb710fu-gop-display.py b/scripts/build-tb710fu-gop-display.py
+index 557e14e..1427667 100644
+--- a/scripts/build-tb710fu-gop-display.py
++++ b/scripts/build-tb710fu-gop-display.py
+@@ -2646,7 +2646,11 @@ def main():
+ 
+     generate_abi_header(output / 'OriginalLegacyFramebufferABI.h', abi)
+     gen_display = output / DISPLAY_SOURCE
+-    gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
++    source470=transform_display(gop_dir / DISPLAY_SOURCE)
++    announce="OriginalLegacyStateRequest request={1,0,0,1,1,{}};\n        applyStateRequest(&request,false);"
++    assert source470.count(announce)==1 and "if(primary && bootMapping)announcePoweredByFirmware();" in source470
++    source470=source470.replace(announce, 'OriginalLegacyStateRequest request={0,1,0,1,1,{}};\n        int rc470=applyStateRequest(&request,false);\n        IOLog("Present470 primary requested=1 powered=1 rc=%x\\n",rc470);')
++    gen_display.write_text(source470)
+ 
+     includes = [output, gop_dir, device / 'package', tree / '.cache/xnu-work/osfmk',
+                 tree / '.cache/xnu-work/libkern']

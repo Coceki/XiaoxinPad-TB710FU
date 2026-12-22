@@ -1,0 +1,174 @@
+--- a/package/Tb710fuInput/Tb710fuInputProbe.cpp
++++ b/package/Tb710fuInput/Tb710fuInputProbe.cpp
+@@ -45,6 +45,7 @@
+ extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
+ extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
+ extern "C" unsigned int tb710fu_wake_ready;
++extern "C" unsigned int tb470_pm[16];
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOPlatformExpert.h>
+@@ -2355,6 +2356,11 @@
+ // already mapped for keys. No sleeping, logging or HID calls in this path.
+ Tb710fuWakeFilter gWakeFilter;
+ uint32_t gKeyResume;
++// Counters are read on the CDC thread after wake. No I/O in standby callbacks.
++static uint32_t s470Short, s470Early, s470Scheduled, s470Sent, s470Skipped;
++static uint32_t s470Will, s470Cancel, s470On, s470Pending;
++#define S470_INC(v) ((void)__atomic_add_fetch(&(v),1u,__ATOMIC_RELAXED))
++#define S470_READ(v) __atomic_load_n(&(v),__ATOMIC_ACQUIRE)
+ uint32_t gWakeByPower;
+ uint32_t gWakeByCover;
+ bool gStandbyCoverClosed;
+@@ -2406,18 +2412,21 @@
+     const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
+     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
+     if (message == kIOMessageSystemWillSleep) {
++        S470_INC(s470Will); __atomic_store_n(&s470Pending, 1u, __ATOMIC_RELEASE);
+         (void)tb710fu_backlight_power(false);
+         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
+         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
+                     armcpu_sleep_stats.entries,
+                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
+     } else if (message == kIOMessageSystemWillNotSleep) {
++        S470_INC(s470Cancel); __atomic_store_n(&s470Pending, 0u, __ATOMIC_RELEASE);
+         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+     } else if (message == kIOMessageSystemWillPowerOn && root) {
+         const char *why = cover ? "TB710FU hall cover"
+                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
+         root->claimSystemWakeEvent(root, 1u, why);
+     } else if (message == kIOMessageSystemHasPoweredOn) {
++        S470_INC(s470On); __atomic_store_n(&s470Pending, 0u, __ATOMIC_RELEASE);
+         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+         const auto &st = armcpu_sleep_stats;
+         uint64_t hz = 0;
+@@ -2515,7 +2524,7 @@
+     uint64_t pwrDownNs = 0u;
+     uint64_t pwrSleepDeadlineNs = 0u;
+     uint64_t sysSleepDeadlineNs = 0u;
+-    uint64_t wakePromoteRetryNs = 0u;
++    uint64_t wakePromoteRetryNs = 0u, wakeReportUntil = 0u;
+     const char *wakePromoteReason = nullptr;
+     bool pwrSwallowed = false;
+     bool releasingWake = false;
+@@ -2526,11 +2535,13 @@
+         const uint64_t now = now_ns();
+ 
+         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
++            __atomic_store_n(&s470Pending, 0u, __ATOMIC_RELEASE);
+             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
+             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+             wakePromoteRetryNs = 0u;
+             wakePromoteReason = nullptr;
+             prevStable = 0;
++            wakeReportUntil = 0;
+             pwrSwallowed = false;
+             releasingWake = true;
+             tb710fu_key_filter_reset(&gKeyFilter);
+@@ -2557,6 +2568,7 @@
+                 /* Retry requestUserActive once after 200 ms in case IOPMrootDomain
+                  * was still finishing SLEEP_STATE->ON_STATE (0->9) on the first call. */
+                 wakePromoteReason = reason;
++                if (power) wakeReportUntil = now + 100000000ull;
+                 wakePromoteRetryNs = now + 200000000ull;
+             }
+         }
+@@ -2575,27 +2587,27 @@
+         }
+         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
+             pwrSleepDeadlineNs = 0u;
+-            if (!tb710fu_backlight_is_off()) {
++            if (tb710fu_backlight_is_off()) S470_INC(s470Early);
++            else {
+                 const bool noSleep = __atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) != 0;
+                 TB710FU_LOG("keys: power short-press -> backlight OFF (no_sleep=%u)\n", noSleep ? 1u : 0u);
+                 if (tb710fu_backlight_power(false)) {
+                     __atomic_add_fetch(&gKeySleeps, 1u, __ATOMIC_RELAXED);
+-                    if (!noSleep && __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
+-                        sysSleepDeadlineNs = now + 1500000000ull;
+-                    }
++
+                 }
+             }
+         }
+         if (sysSleepDeadlineNs != 0u && now >= sysSleepDeadlineNs) {
+             sysSleepDeadlineNs = 0u;
+-            if (tb710fu_backlight_is_off() &&
++            if (!S470_READ(s470Pending) && tb710fu_backlight_is_off() &&
+                 !__atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) &&
+                 __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
+                 if (auto *root = ::IOService::getPMRootDomain()) {
+                     TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
++                    S470_INC(s470Sent);
+                     (void)root->receivePowerNotification(kIOPMSleepNow);
+-                }
+-            }
++                } else S470_INC(s470Skipped);
++            } else S470_INC(s470Skipped);
+         }
+ 
+         if (tb710fu_keys_sample(&gSpmi, &gKeys, &pressed) == 0) {
+@@ -2632,6 +2644,11 @@
+                     if (auto *root = ::IOService::getPMRootDomain()) {
+                         root->requestUserActive(gKeysDevice, "PowerButton");
+                     }
++                    if (!__atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE)) {
++                        wakeReportUntil = now + 100000000ull;
++                        wakePromoteRetryNs = now + 200000000ull;
++                        wakePromoteReason = "PowerButton";
++                    }
+                     __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
+                 } else {
+                     pwrSwallowed = false;
+@@ -2650,12 +2667,20 @@
+                 TB710FU_LOG("keys: power up held=%llums swallowed=%u bl_off=%u\n",
+                             (unsigned long long)heldMs, pwrSwallowed ? 1u : 0u,
+                             tb710fu_backlight_is_off() ? 1u : 0u);
+-                if (!pwrSwallowed && heldMs > 0ull && heldMs < 1500ull && !tb710fu_backlight_is_off()) {
++                if (!pwrSwallowed && heldMs > 0ull && heldMs < 1500ull) {
++                    S470_INC(s470Short);
+                     /* When no_sleep is enabled, extinguish backlight immediately without
+                      * forwarding CONSUMER_POWER to loginwindow (keeps Wi-Fi/SSH/CDC online).
+                      * Otherwise give macOS 600 ms to act on CONSUMER_POWER via Display PM. */
+                     const bool noSleep = __atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) != 0;
+-                    pwrSleepDeadlineNs = now + (noSleep ? 50000000ull : 600000000ull);
++                    // Display PM can win the race both before and after key-up.
++                    const bool alreadyOff = tb710fu_backlight_is_off();
++                    if (alreadyOff) S470_INC(s470Early);
++                    if (!alreadyOff) pwrSleepDeadlineNs = now + (noSleep ? 50000000ull : 600000000ull);
++                    if (!noSleep && S470_READ(tb710fu_wake_ready) && !S470_READ(s470Pending)) {
++                        S470_INC(s470Scheduled);
++                        sysSleepDeadlineNs = now + 2100000000ull;
++                    }
+                 }
+                 pwrSwallowed = false;
+                 pwrDownNs = 0u;
+@@ -2668,7 +2693,9 @@
+                  pwrDownNs != 0u && (now - pwrDownNs) < 1500000000ull)) {
+                 hidSample = (uint8_t)(hidSample & ~TB710FU_KEY_SAMPLE_POWER);
+             }
+-            keys_submit(tb710fu_keys_hid_bits(hidSample));
++            const unsigned wakeBit = (now < wakeReportUntil &&
++                !__atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE)) ? 8u : 0u;
++            keys_submit(tb710fu_keys_hid_bits(hidSample) | wakeBit);
+             prevStable = cur;
+         }
+ 
+@@ -3263,6 +3290,17 @@
+            gPogoState.uartReady ? 1u : 0u,
+            gPogoState.rxFrames,
+            gPogoState.rxErrors);
++    printf("\nSleep470 short=%u early=%u scheduled=%u sent=%u skip=%u will=%u cancel=%u on=%u pending=%u no_sleep=%d\n",
++           S470_READ(s470Short),S470_READ(s470Early),S470_READ(s470Scheduled),S470_READ(s470Sent),
++           S470_READ(s470Skipped),S470_READ(s470Will),S470_READ(s470Cancel),S470_READ(s470On),
++           S470_READ(s470Pending),S470_READ(gNoSleepEnabled));
++    printf("Sleep470 pm=%u denied=%u err=%u why=%u asleep_ticks=%llu\n",
++           S470_READ(tb470_pm[0]),S470_READ(tb470_pm[1]),S470_READ(tb470_pm[2]),S470_READ(tb470_pm[3]),
++           (unsigned long long)armcpu_sleep_stats.asleep_ticks);
++    printf("Sleep470 bootReq=%u bootDone=%u recv=%u flags=%u dispatch=%u event=%u notify=%u bootEv=%u demand=%u active=%u private=%u changed=%u\n",
++        S470_READ(tb470_pm[4]),S470_READ(tb470_pm[5]),S470_READ(tb470_pm[6]),S470_READ(tb470_pm[7]),
++        S470_READ(tb470_pm[8]),S470_READ(tb470_pm[9]),S470_READ(tb470_pm[10]),S470_READ(tb470_pm[11]),
++        S470_READ(tb470_pm[12]),S470_READ(tb470_pm[13]),S470_READ(tb470_pm[14]),S470_READ(tb470_pm[15]));
+     printf("TB710FU Standby: ready=%u fail=%d entries=%u phase=%u reason=%u intid=%u ticks=%u sp=%u masked=%u cf=%u\n",
+            __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_RELAXED),
+            (int)__atomic_load_n(&gStandbyFail, __ATOMIC_RELAXED),
